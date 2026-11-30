@@ -38,6 +38,8 @@ namespace MP3Player
         private readonly Button reset = CreateButton("リセット");
         private AudioFileReader reader;
         private volatile WasapiOut output;
+        private TrackSamples outputSamples;
+        private Action pendingTrackChange;
         private string outputDeviceId;
         private long outputStartPosition;
         private MediaControls mediaControls;
@@ -79,10 +81,10 @@ namespace MP3Player
             }
             Controls.Add(layout);
 
-            previous.Click += (sender, e) => PlayPrevious();
-            restart.Click += (sender, e) => Advance(repeatCurrent: true);
+            previous.Click += (sender, e) => ChangeTrackAfterFade(PlayPrevious);
+            restart.Click += (sender, e) => ChangeTrackAfterFade(() => Advance(repeatCurrent: true));
             playbackToggle.Click += (sender, e) => TogglePlayback();
-            next.Click += (sender, e) => Advance();
+            next.Click += (sender, e) => ChangeTrackAfterFade(() => Advance());
             mode.Click += (sender, e) =>
             {
                 queue.CycleMode();
@@ -152,6 +154,18 @@ namespace MP3Player
                 UpdateControls();
         }
 
+        private void ChangeTrackAfterFade(Action changeTrack)
+        {
+            if (pendingTrackChange != null || IsPlaying)
+            {
+                pendingTrackChange += changeTrack;
+                outputSamples.BeginFadeOut();
+                return;
+            }
+
+            changeTrack();
+        }
+
         private void Advance(bool repeatCurrent = false)
         {
             CloseTrack();
@@ -200,7 +214,8 @@ namespace MP3Player
                 // Keep the same shared mode, event synchronization and latency as WasapiOut's default.
                 var device = new WasapiOut(endpoint, AudioClientShareMode.Shared, true, 200);
                 output = device;
-                device.Init(reader);
+                outputSamples = new TrackSamples(reader);
+                device.Init(outputSamples.ToWaveProvider());
                 device.PlaybackStopped += PlaybackStopped;
                 device.Play();
             }
@@ -248,6 +263,12 @@ namespace MP3Player
 
         private void PausePlayback()
         {
+            if (pendingTrackChange != null)
+            {
+                pendingTrackChange += PausePlayback;
+                return;
+            }
+
             if (!IsPlaying)
                 return;
 
@@ -294,8 +315,22 @@ namespace MP3Player
                 return;
 
             if (e.Exception is COMException comError && IsOutputUnavailable(comError))
+            {
                 SuspendOutput();
-            else if (e.Exception != null)
+                return;
+            }
+
+            Action changeTrack = pendingTrackChange;
+            if (changeTrack != null)
+            {
+                pendingTrackChange = null;
+                if (e.Exception != null)
+                    Trace.WriteLine(e.Exception);
+                changeTrack();
+                return;
+            }
+
+            if (e.Exception != null)
                 SkipFailedTrack(e.Exception);
             else if (reader.Position == 0)
                 SkipFailedTrack(new InvalidDataException("The MP3 contains no playable audio."));
@@ -355,6 +390,8 @@ namespace MP3Player
         {
             WasapiOut device = output;
             output = null;
+            outputSamples = null;
+            pendingTrackChange = null;
             outputDeviceId = null;
             try
             {
@@ -459,10 +496,10 @@ namespace MP3Player
                     break;
                 case SystemMediaTransportControlsButton.Next:
                     if (next.Enabled)
-                        Advance();
+                        ChangeTrackAfterFade(() => Advance());
                     break;
                 case SystemMediaTransportControlsButton.Previous:
-                    PlayPrevious();
+                    ChangeTrackAfterFade(PlayPrevious);
                     break;
             }
         }
